@@ -1,0 +1,474 @@
+REAL ESTATE ERP FRONTEND GUIDE
+==============================
+
+Purpose
+-------
+This guide explains how the frontend in the real-state-erp project is put
+together, how a browser request flows through the app, and what each screen
+does. It is based on the current source under frontend/src.
+
+The frontend is the user interface for a real-estate operations system. It
+does not contain the authoritative business database or business rules.
+Records are loaded from and saved to the FastAPI backend. Most validation
+that protects inventory, bookings, payments, permissions, and audit history
+must ultimately be enforced by that backend.
+
+
+1. FRONTEND TECHNOLOGY
+----------------------
+- React 19 renders the application.
+- Vite serves the development app and creates the production build.
+- React Router handles browser routes and page navigation.
+- TanStack Query fetches and caches API data and coordinates refreshes after
+  changes.
+- Axios sends HTTP requests to the backend.
+- React Hook Form manages form state; Zod schemas validate form input.
+- Recharts draws the dashboard charts.
+- Lucide React provides icons.
+- Tailwind CSS v4 supplies the utility-first styling.
+- Vitest and React Testing Library test frontend behavior.
+
+The frontend package and its commands are in:
+  frontend/package.json
+
+The Vite and test configuration is in:
+  frontend/vite.config.js
+
+
+2. STARTUP: FROM HTML TO THE APPLICATION
+----------------------------------------
+1. The browser loads frontend/index.html.
+2. The HTML has a root element with id="root" and loads /src/main.jsx.
+3. frontend/src/main.jsx imports the global CSS, creates a React root, and
+   renders App inside React.StrictMode.
+4. frontend/src/App.jsx wraps the router in AppProviders.
+5. frontend/src/app/providers/AppProviders.jsx installs three app-wide
+   providers:
+     - QueryClientProvider: shared TanStack Query cache and query defaults.
+     - ToastProvider: app-wide success, error, and information notifications.
+     - AuthProvider: current-user, login, logout, and startup session state.
+6. frontend/src/app/router/AppRouter.jsx maps URL paths to page components.
+7. Authenticated pages are placed inside AppLayout, which supplies the
+   persistent navigation, header, notification menu, profile menu, and page
+   outlet.
+
+Query defaults:
+- A failed query is retried once.
+- Queries are considered fresh for 15 seconds by default.
+- Data is not automatically refetched just because the browser window gets
+  focus.
+- Individual queries can override these defaults.
+
+
+3. ROUTING AND ACCESS CONTROL
+-----------------------------
+The route table is in frontend/src/app/router/AppRouter.jsx.
+
+Public route:
+  /login
+
+Authenticated routes:
+  /dashboard
+  /projects
+  /projects/:id
+  /inventory
+  /inventory/:id
+  /customers
+  /customers/:id
+  /bookings
+  /bookings/:id
+  /collections
+  /complaints
+  /reports
+  /employees
+  /settings
+
+The root path redirects to /dashboard. Unknown paths also redirect to
+/dashboard.
+
+ProtectedRoute (frontend/src/features/auth/ProtectedRoute.jsx):
+- Displays a session-verification state while authentication is initializing.
+- Redirects an unauthenticated user to /login.
+- Shows an Access Restricted message when the user has none of the
+  permissions required by that route.
+- Renders the requested page if access is allowed.
+
+The permission helper is frontend/src/utils/permissions.js. It allows users
+with is_superuser=true or role_name="ADMIN" and otherwise checks the
+permissions array returned by the backend.
+
+Important: this is UI access control, not a security boundary by itself.
+Backend endpoints also have to enforce permissions. Routes with multiple
+required permissions use the helper's "any of these permissions" behavior.
+For example, the combined Customers & Leads route can open for a user with
+either customers:read or leads:read; the page separately hides lead controls
+when the user lacks lead permissions.
+
+AppLayout filters sidebar links by permission. It also builds breadcrumbs from
+the current URL, shows the signed-in employee, and loads recent operational
+activity for its notification menu.
+
+
+4. AUTHENTICATION AND SESSION LIFECYCLE
+---------------------------------------
+Authentication state is owned by:
+  frontend/src/features/auth/AuthContext.jsx
+
+At startup, AuthProvider:
+1. Calls GET /auth/setup-status.
+2. If the backend says initial setup is needed, it displays that setup state
+   on the login screen.
+3. Otherwise, it attempts to restore a session by calling the refresh
+   endpoint. The browser can send the backend's HttpOnly refresh cookie.
+4. If the request indicates the backend cannot be reached, the login screen
+   displays a backend connection warning and a retry action.
+
+LoginPage (frontend/src/features/auth/LoginPage.jsx) displays either:
+- The initial administrator form when there are no employee accounts.
+- The employee sign-in form after setup is complete.
+
+React Hook Form and Zod validate the login and setup fields before submitting.
+The setup form requires a name, valid email, password of at least 10
+characters, and matching confirmation. Successful login/setup puts the
+employee into AuthContext and navigates to /dashboard.
+
+Tokens and HTTP behavior live in frontend/src/services/apiClient.js:
+- API base URL: VITE_API_BASE_URL, if configured; otherwise
+  http://localhost:8000/api/v1.
+- Axios sends credentials/cookies and has a 15-second request timeout.
+- Access and refresh token values are kept in JavaScript memory, not browser
+  localStorage or sessionStorage.
+- The request interceptor adds "Authorization: Bearer <access token>" when
+  an access token is present.
+- On a 401 from a non-login/setup/refresh request, Axios tries one refresh
+  request and then retries the original request once.
+- Concurrent 401 responses share one refresh request.
+- If refresh fails, tokens are cleared and AuthContext removes the user.
+- Logout calls the backend, then clears the in-memory session even if the
+  network call fails.
+
+Because access tokens are in memory, a page reload loses them. Startup refresh
+is used to try to recover the session using the refresh token/cookie. The
+backend must be running for login, setup, session restoration, and live data.
+The frontend does not substitute sample records when the API is unavailable.
+
+The API base URL can be set for Vite using a VITE_API_BASE_URL environment
+variable, normally in a frontend-local Vite environment file such as
+frontend/.env.local. Restart the Vite server after changing it.
+
+
+5. API SERVICES AND DATA FLOW
+-----------------------------
+The API wrapper functions are in:
+  frontend/src/services/erpServices.js
+
+They group requests by feature:
+- authService: setup status, setup, login, refresh, logout, current user,
+  password change.
+- employeesService: roles, employee list/create/update.
+- dashboardService: dashboard metrics and activity logs.
+- projectsService: project list/detail/create/update/archive/delete.
+- inventoryService: unit list/detail/create/update/status change.
+- customersService: customer list/detail/profile/create/update.
+- leadsService: lead list/detail/create/update/conversion.
+- bookingsService: list/detail/create/confirm/complete-sale/cancel.
+- collectionsService: list/summary/detail/create/reversal.
+- complaintsService: list/detail/create/update.
+- reportsService: report data and CSV download.
+
+The common Axios client is apiClient.js. Feature pages generally call the
+service functions through TanStack Query:
+
+READ:
+  useQuery(queryKey, queryFn)
+  -> feature service function
+  -> apiClient (Axios)
+  -> FastAPI endpoint
+  -> response is cached under queryKey
+  -> page renders loading, error, empty, or populated state
+
+WRITE:
+  form/button
+  -> useMutation(mutationFn)
+  -> feature service function
+  -> API
+  -> show toast on success or error
+  -> invalidate affected query keys
+  -> TanStack Query reloads stale lists/details
+
+Query keys include the parameters that define a view, such as current page,
+search, status filter, date range, or record id. This keeps separately
+filtered/paged data from being mixed together. On successful writes, pages
+invalidate related keys (for example bookings, inventory, and dashboard
+after a booking), so the screen reflects server state.
+
+The UI usually sends filters and pagination parameters to the API instead of
+loading all records and filtering them in the browser. Some forms load
+reference data, such as projects or customers, only when a modal is opened.
+
+
+6. FEATURE SCREENS AND WORKFLOWS
+--------------------------------
+
+Dashboard
+  File: frontend/src/features/dashboard/DashboardPage.jsx
+
+- Calls the dashboard endpoint with optional start and end dates.
+- Shows summary cards for projects, units, customers/leads, bookings,
+  collections, outstanding balances, and open complaints.
+- Uses Recharts for inventory distribution, project inventory, and monthly
+  booking/collection trends.
+- Provides recent bookings, customers, collections, and activity information
+  when the API response includes them.
+- Uses loading placeholders and an error view with retry.
+
+Projects
+  Files: frontend/src/features/projects/ProjectsPage.jsx
+         frontend/src/features/projects/ProjectDetailPage.jsx
+
+- The list page queries projects with search, status, sorting, and pagination.
+- Users with projects:write can create or edit a project in a modal and can
+  request safe archival. The UI omits write actions for read-only users.
+- A row can open its project detail route.
+- The detail page shows project metadata, inventory counts, booking value,
+  collections, and the project's inventory units.
+- Project and inventory changes are sent to the backend; the frontend does
+  not decide whether a project can safely be deleted or archived.
+
+Inventory
+  Files: frontend/src/features/inventory/InventoryPage.jsx
+         frontend/src/features/inventory/InventoryDetailPage.jsx
+
+- The list supports search, project, unit type, status, price and size filters,
+  sorting, and pagination.
+- Authorized users can create/edit units. The form calculates a display
+  estimate from base price + additional charges - discount; the backend
+  remains responsible for validating and storing the final price.
+- Unit details show location/specification, pricing, status, and history where
+  returned by the API.
+- Users with inventory:write can request a status change and must enter a
+  reason. The UI warns that booking-related states should be changed through
+  booking management; the backend enforces the real transition rules.
+
+Customers and Sales Leads
+  Files: frontend/src/features/customers/CustomersLeadsPage.jsx
+         frontend/src/features/customers/CustomerProfilePage.jsx
+
+- One page has Customers and Sales Leads tabs. The lead tab appears only for
+  users who can read leads.
+- Customer list supports search, pagination, create, and edit. If a new
+  customer create returns HTTP 409 for a possible duplicate, the page keeps
+  the form data and presents the duplicate confirmation flow before retrying.
+- Leads support search, status filtering, create, edit, and conversion into a
+  customer.
+- The profile page presents customer details and related booking, payment,
+  and complaint history.
+
+Bookings
+  Files: frontend/src/features/bookings/BookingsPage.jsx
+         frontend/src/features/bookings/BookingDetailPage.jsx
+
+- Booking list supports search/status filtering and pagination.
+- The create modal loads projects and customers, then loads available units
+  for the selected project. It displays the selected unit price less discount
+  so the user can review the proposed agreed price.
+- A successful create invalidates booking, inventory, and dashboard data.
+- Users with bookings:write can confirm pending bookings. Users with
+  bookings:cancel can request cancellation and provide a reason.
+- Detail view shows price, collected/outstanding amounts, status history, and
+  collections when the user has collections:read.
+- A confirmed booking can be marked sold through the detail screen.
+- The backend is responsible for reservation concurrency, valid transitions,
+  balance checks, and inventory restoration.
+
+Collections
+  File: frontend/src/features/collections/CollectionsPage.jsx
+
+- Shows collection summary cards and a searchable/filterable, paginated
+  payment ledger.
+- Users with collections:write can record a payment associated with a booking.
+- Users with collections:reverse can initiate a reversal and provide a reason.
+- Successful writes invalidate collection summaries, ledger rows, and booking
+  data. The backend owns amount/balance validation and ledger semantics.
+
+Complaints
+  File: frontend/src/features/complaints/ComplaintsPage.jsx
+
+- Lists customer complaints with search, status, priority, and pagination.
+- Authorized users can log a complaint against a customer and project.
+- Opening a complaint loads detail and history in a modal.
+- Users with complaints:write can change status/priority, assign an officer
+  when employee read access is available, and enter resolution/action notes.
+- The backend validates resolution requirements and records history.
+
+Reports
+  File: frontend/src/features/reports/ReportsPage.jsx
+
+- Filters the report selector according to operational/financial report
+  permissions.
+- Report types are declared in frontend/src/constants/erpOptions.js:
+  project overview, inventory status, project inventory, customer directory,
+  lead status, booking ledger, booking cancellations, collection receipts,
+  outstanding balance, and complaints.
+- Supports project/date/search filters and pagination.
+- CSV export requests a blob, creates a temporary download link, and reports
+  success/failure through toasts.
+- Report rows and summaries are generated by the backend.
+
+Employees
+  File: frontend/src/features/employees/EmployeesPage.jsx
+
+- Lists employee accounts with search, role filtering, and pagination.
+- Users with employees:manage can create accounts, edit name/phone/role, and
+  activate/deactivate other accounts.
+- The signed-in user's own account is not offered the activate/deactivate
+  control.
+- Available roles are represented in erpOptions.js and also obtained from the
+  API where needed.
+
+Settings
+  File: frontend/src/features/settings/SettingsPage.jsx
+
+- Displays the current employee's name, employee code, email, role, and
+  granted permissions.
+- Provides a change-password form. Zod checks the minimum password length and
+  matching confirmation; the API receives current and new password only.
+
+
+7. SHARED COMPONENTS AND FORM RULES
+-----------------------------------
+Shared page/table states:
+  frontend/src/components/common/CommonStates.jsx
+    SearchBar, PageHeader, EmptyState, ErrorState, LoadingSkeleton
+  frontend/src/components/common/DataTable.jsx
+    Reusable table with loading/error/empty states, optional row clicks,
+    custom cell renderers, and optional pagination.
+
+Reusable UI:
+  frontend/src/components/ui/Button.jsx
+    Variants (primary, secondary, danger, ghost), sizes, disabled and loading.
+  frontend/src/components/ui/FormFields.jsx
+    Forward-ref Input, Textarea, and Select components with labels and errors.
+  frontend/src/components/ui/Modal.jsx
+    Dialog with close button and Escape-key handling.
+  frontend/src/components/ui/ConfirmDialog.jsx
+    Confirmation wrapper around Modal.
+  frontend/src/components/ui/Pagination.jsx
+    Previous/next controls and record range.
+  frontend/src/components/ui/StatusBadge.jsx
+    Color-coded status labels.
+
+Forms usually combine:
+- React Hook Form to connect inputs to form state.
+- Zod schemas via zodResolver to show client-side validation messages.
+- A TanStack Query mutation to submit values.
+- Toasts for server success or API error.
+
+Client-side validation improves usability but is not a replacement for API
+validation. API errors are extracted by frontend/src/utils/formatters.js.
+Network failures produce a message that the FastAPI server may be unavailable.
+
+Toast behavior is in frontend/src/components/feedback/ToastContext.jsx.
+Toasts support success, error, and info styles, auto-dismiss after about
+4.5 seconds, and can be dismissed manually.
+
+
+8. SHARED CONSTANTS, FORMATTING, AND STYLES
+-------------------------------------------
+frontend/src/constants/erpOptions.js contains the lists used in selectors:
+project statuses, unit types/statuses, lead statuses, booking statuses,
+payment methods/types, complaint priorities/statuses, employee roles, and
+report types.
+
+frontend/src/utils/formatters.js provides:
+- formatCurrency: formats values as US dollars (USD).
+- formatNumber: formats numbers using en-US separators.
+- formatDate and formatDateTime: display dates in en-US locale.
+- extractApiError: turns API/network responses into a readable message.
+
+Currency formatting is currently USD in the frontend regardless of what
+currency the backend data represents. Review this if the business uses a
+different currency.
+
+frontend/src/styles/index.css imports Tailwind CSS, sets the body/display/
+monospace font defaults, and honors reduced-motion preferences. The HTML
+loads DM Sans, Plus Jakarta Sans, and JetBrains Mono from Google Fonts.
+
+
+9. TESTING
+----------
+Test configuration:
+  frontend/vite.config.js
+  frontend/src/test/setup.js
+
+Main test file:
+  frontend/src/test/erp.test.jsx
+
+It uses Vitest, React Testing Library, jsdom, and mocked service calls. Current
+coverage includes shared UI states, login/setup validation, frontend
+permission gating, and a booking-list/create interaction. The tests do not
+start FastAPI or PostgreSQL and are not end-to-end tests of the complete
+system.
+
+Commands from the frontend folder:
+  npm test
+  npm run build
+  npm run preview
+
+The package also defines "npm run lint" as "eslint src"; check that ESLint is
+available in the installed environment before relying on that command.
+
+
+10. BUILD AND DEPLOYMENT NOTES
+------------------------------
+Development:
+  cd frontend
+  npm install
+  npm run dev
+
+Vite listens on port 3000 and binds to 0.0.0.0 as configured in package.json
+and vite.config.js. By default, the API URL is http://localhost:8000/api/v1.
+The FastAPI API and database must be available for login and real application
+data.
+
+Production build:
+  npm run build
+
+Vite writes static assets to frontend/dist. The frontend/nginx.conf file
+serves static files and routes unknown paths back to index.html, which is
+required for React Router deep links in a static SPA deployment.
+
+The current docker-compose.yml references frontend and backend Dockerfiles,
+but this workspace does not contain those Dockerfiles. The Nginx config alone
+does not create a Docker image. A Compose build therefore needs the missing
+Docker build definitions (or another deployment method).
+
+
+11. SOURCE MAP
+-------------
+frontend/src/main.jsx                         Browser entry point
+frontend/src/App.jsx                           Provider/router composition
+frontend/src/app/providers/AppProviders.jsx    Global React providers
+frontend/src/app/router/AppRouter.jsx          URL routes and route guards
+frontend/src/app/layouts/AppLayout.jsx         Authenticated shell/navigation
+frontend/src/features/                         Feature screens and auth
+frontend/src/components/common/                Page/table states
+frontend/src/components/ui/                     Shared controls
+frontend/src/components/feedback/               Toast notifications
+frontend/src/services/apiClient.js              Axios and token handling
+frontend/src/services/erpServices.js            Per-module API wrappers
+frontend/src/constants/erpOptions.js            Selector/status/report options
+frontend/src/utils/permissions.js               Frontend permission helpers
+frontend/src/utils/formatters.js                 Display and API error helpers
+frontend/src/styles/index.css                    Tailwind and base styles
+frontend/src/test/                               Frontend tests
+
+
+12. QUICK MENTAL MODEL
+----------------------
+The route chooses a feature page. AuthContext tells the page who is signed in.
+The page uses a service wrapper to call the FastAPI backend. TanStack Query
+stores server responses and reloads them after successful mutations. Shared
+components display the result consistently. Permissions control which
+screens/actions are presented, while the backend remains the source of truth
+for authorization and business rules.
